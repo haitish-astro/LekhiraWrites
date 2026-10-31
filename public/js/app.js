@@ -816,7 +816,8 @@ function openStudio() {
     ];
     body.append(el('div', { class: 'studio-list' }, items.map(([ic, t, d]) => el('div', { class: 'studio-item' }, el('div', { class: 'ic', icon: ic }), el('div', {}, el('b', { text: t }), el('span', { text: d }))))));
     body.append(el('div', { class: 'note-card', icon: 'heart' }, el('span', { text: 'Writing, saving and exporting in Lekhira Writes stay free. We never put your own words behind a paywall.' })));
-    body.append(el('p', { class: 'hint', text: 'Lekhira Studio is in testing now. Ask us at lekhira.com to join the next group of testers.' }));
+    body.append(el('p', { class: 'hint' }, 'Lekhira Studio is coming soon, and your Lekhira account will unlock it. ',
+      el('a', { href: 'https://lekhira.com/studio/', target: '_blank', rel: 'noopener', text: 'See Lekhira Studio' })));
     body.lastChild.style.marginTop = '16px';
   });
 }

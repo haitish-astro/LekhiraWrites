@@ -13,6 +13,7 @@ window.LEKHIRA_BASE = '__BASE__';
   const page = document.documentElement.dataset.page;
   if (page === 'app' && !(path === '/app' || path.startsWith('/app/'))) { location.replace(`${base}/not-found/`); return; }
   if (page === 'auth' && signedIn) { location.replace(`${base}/app/`); return; }
+  if (page === 'home') { location.replace(`${base}/${signedIn ? 'app' : 'signin'}/`); return; }
 
   document.addEventListener('DOMContentLoaded', () => {
     let hidden = false;

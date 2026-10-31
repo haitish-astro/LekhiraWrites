@@ -53,8 +53,14 @@ function rawRequest(path, headers) {
 
   let alice, bob, aliceBook, chapter;
 
-  await test('security headers on pages', async () => {
+  await test('the front page goes straight to sign in (lekhira.com is the home page)', async () => {
     const r = await call('GET', '/');
+    assert.equal(r.status, 302);
+    assert.equal(r.headers.get('location'), '/signin');
+  });
+
+  await test('security headers on pages', async () => {
+    const r = await call('GET', '/signin');
     assert.equal(r.status, 200);
     assert.match(r.headers.get('content-security-policy'), /default-src 'none'/);
     assert.match(r.headers.get('content-security-policy'), /frame-ancestors 'none'/);

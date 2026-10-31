@@ -126,7 +126,7 @@ function createApp({ db, limiter, mailer }) {
     '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8',
   };
   const PAGES = {
-    '/': 'index.html', '/signin': 'auth.html', '/signup': 'auth.html', '/forgot': 'auth.html', '/reset': 'auth.html',
+    '/signin': 'auth.html', '/signup': 'auth.html', '/forgot': 'auth.html', '/reset': 'auth.html',
     '/verify': 'auth.html', '/legal': 'legal.html',
   };
   // After signing in, go back to a desktop sign-in request if that's what sent the writer here.
@@ -176,6 +176,8 @@ ${mails.length ? mails.map((m) => `<h2>${esc((m.text.split('\n')[1] || '').repla
   async function handlePage(req, res, url) {
     if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'Method not allowed.');
     const p = url.pathname;
+    // writes.lekhira.com is the editor: the front page is lekhira.com, so / goes straight in.
+    if (p === '/') return redirect(res, (await sessionFrom(req)) ? '/app' : '/signin');
     if (p === '/app' || p.startsWith('/app/')) {
       if (!(await sessionFrom(req))) return redirect(res, '/signin');
       return sendFile(req, res, 'app.html');

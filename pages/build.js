@@ -27,7 +27,7 @@ fs.writeFileSync(path.join(OUT, 'js', 'preview.js'), fs.readFileSync(path.join(_
 const rebase = (s) => s.replace(/\b(href|src)="\/(?!\/)/g, `$1="${BASE}/`);
 
 function page(src, dest, kind) {
-  let html = rebase(fs.readFileSync(path.join(PUBLIC, src), 'utf8'));
+  let html = rebase(fs.readFileSync(path.isAbsolute(src) ? src : path.join(PUBLIC, src), 'utf8'));
   html = html.replace('<html lang="en">', `<html lang="en" data-page="${kind}">`);
   html = html.replace('</head>', `  <link rel="stylesheet" href="${BASE}/css/preview.css">\n</head>`);
   // preview.js first (it sets the base path), the stand-in API right after api.js.
@@ -39,7 +39,8 @@ function page(src, dest, kind) {
   fs.writeFileSync(file, html);
 }
 
-page('index.html', 'index.html', 'home');
+// The front page is lekhira.com; here / just sends writers to sign in or to their books.
+page(path.join(__dirname, 'home.html'), 'index.html', 'home');
 page('auth.html', 'signin/index.html', 'auth');
 page('auth.html', 'signup/index.html', 'auth');
 for (const p of ['forgot', 'reset', 'verify']) page('auth.html', `${p}/index.html`, 'account');
