@@ -19,7 +19,12 @@ fs.cpSync(PUBLIC, OUT, { recursive: true });
 fs.writeFileSync(path.join(OUT, '.nojekyll'), '');
 // The custom domain (also set under Settings → Pages); kept here so it's visible in the repo.
 if (DOMAIN && !BASE) fs.writeFileSync(path.join(OUT, 'CNAME'), `${DOMAIN}\n`);
-fs.copyFileSync(path.join(__dirname, 'preview-api.js'), path.join(OUT, 'js', 'preview-api.js'));
+// The preview's stand-in API, with the same structure templates as the server.
+const templates = require('../server/templates.js');
+const allTemplates = templates.list().map((x) => ({ ...x, chapters: templates.get(x.id).chapters }));
+const previewApi = fs.readFileSync(path.join(__dirname, 'preview-api.js'), 'utf8');
+if (!previewApi.includes("'__TEMPLATES__'")) throw new Error('preview-api.js has no templates placeholder');
+fs.writeFileSync(path.join(OUT, 'js', 'preview-api.js'), previewApi.replace("'__TEMPLATES__'", () => JSON.stringify(allTemplates)));
 fs.copyFileSync(path.join(__dirname, 'preview.css'), path.join(OUT, 'css', 'preview.css'));
 fs.writeFileSync(path.join(OUT, 'js', 'preview.js'), fs.readFileSync(path.join(__dirname, 'preview.js'), 'utf8').replace("'__BASE__'", JSON.stringify(BASE)));
 

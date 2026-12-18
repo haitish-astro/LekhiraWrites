@@ -199,6 +199,190 @@ function rawRequest(path, headers) {
     assert.match(r.text, /# Chapter One/);
   });
 
+  // ---------- planning, story bible, find & replace, import & export ----------
+  const convert = require('../server/convert.js');
+  let plan, planChapters;
+  const para = (id, ...runs) => ({ id, t: 'p', r: runs.map((r) => (typeof r === 'string' ? { x: r } : r)) });
+  async function saveDoc(ch, blocks) {
+    const cur = (await call('GET', `/api/chapters/${ch.id}`, { cookie: alice })).json.chapter;
+    const r = await call('PUT', `/api/chapters/${ch.id}`, { cookie: alice, body: { doc: { v: 1, blocks }, baseVersion: cur.version } });
+    assert.equal(r.status, 200, r.text);
+  }
+
+  await test('templates: listed, and a new book gets their chapters with synopses', async () => {
+    const t = await call('GET', '/api/templates', { cookie: alice });
+    assert.equal(t.status, 200);
+    const three = t.json.templates.find((x) => x.id === 'three-act');
+    assert.ok(three && three.chapters.length > 3);
+    const r = await call('POST', '/api/books', { cookie: alice, body: { title: 'Planned', template: 'three-act' } });
+    assert.equal(r.status, 201, r.text);
+    plan = r.json.book;
+    planChapters = (await call('GET', `/api/books/${plan.id}`, { cookie: alice })).json.chapters;
+    assert.equal(planChapters.length, three.chapters.length);
+    assert.ok(planChapters.every((c) => c.synopsis.length > 10));
+    const unknown = await call('POST', '/api/books', { cookie: alice, body: { title: 'Odd', template: '../../etc' } });
+    assert.equal(unknown.status, 201);
+    assert.equal((await call('GET', `/api/books/${unknown.json.book.id}`, { cookie: alice })).json.chapters.length, 1);
+    await call('DELETE', `/api/books/${unknown.json.book.id}`, { cookie: alice });
+  });
+
+  await test('chapter synopsis and notes keep line breaks, have limits, and stay private', async () => {
+    const ch = planChapters[0];
+    const r = await call('PATCH', `/api/chapters/${ch.id}`, { cookie: alice, body: { synopsis: 'She leaves.\nHe stays.', notes: 'Line one\n\nLine three\u0000\u202e' } });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.chapter.synopsis, 'She leaves.\nHe stays.');
+    assert.equal(r.json.chapter.notes, 'Line one\n\nLine three');
+    assert.equal((await call('GET', `/api/chapters/${ch.id}`, { cookie: alice })).json.chapter.notes, 'Line one\n\nLine three');
+    assert.equal((await call('PATCH', `/api/chapters/${ch.id}`, { cookie: alice, body: { synopsis: 'x'.repeat(2001) } })).status, 400);
+    assert.equal((await call('PATCH', `/api/chapters/${ch.id}`, { cookie: alice, body: { notes: 42 } })).status, 400);
+    assert.equal((await call('PATCH', `/api/chapters/${ch.id}`, { cookie: bob, body: { notes: 'mine now' } })).status, 404);
+    const json = await call('GET', `/api/books/${plan.id}/export?format=json`, { cookie: alice });
+    assert.equal(json.json.chapters[0].synopsis, 'She leaves.\nHe stays.');
+  });
+
+  await test('a book’s finish date must be a real date', async () => {
+    const ok = await call('PATCH', `/api/books/${plan.id}`, { cookie: alice, body: { deadline: '2027-03-01', wordGoal: 60000 } });
+    assert.equal(ok.status, 200, ok.text);
+    assert.equal(ok.json.book.deadline, '2027-03-01');
+    for (const bad of ['2027-02-30', '27-03-01', 'tomorrow', '1999-01-01', 20270301]) {
+      assert.equal((await call('PATCH', `/api/books/${plan.id}`, { cookie: alice, body: { deadline: bad } })).status, 400, String(bad));
+    }
+    assert.equal((await call('PATCH', `/api/books/${plan.id}`, { cookie: alice, body: { deadline: '' } })).json.book.deadline, '');
+  });
+
+  let mira;
+  await test('story bible: entries, other names, and the chapters they appear in', async () => {
+    await saveDoc(planChapters[0], [para('a1', 'Mira walked to Port Ashen. The miracle was small.')]);
+    await saveDoc(planChapters[1], [para('b1', 'Nobody spoke of the ', { x: 'Captain', m: 2 }, ' again.')]);
+    const c = await call('POST', `/api/books/${plan.id}/elements`, { cookie: alice, body: { kind: 'character', name: '  Mira  Vale ', aliases: 'Mira, the Captain, Mira', summary: 'A pilot', body: 'Born at sea.\nHates rain.' } });
+    assert.equal(c.status, 201, c.text);
+    mira = c.json.element;
+    assert.equal(mira.name, 'Mira Vale');
+    assert.deepEqual(mira.aliases, ['Mira', 'the Captain']);
+    assert.equal(mira.body, 'Born at sea.\nHates rain.');
+    await call('POST', `/api/books/${plan.id}/elements`, { cookie: alice, body: { kind: 'place', name: 'Port Ashen' } });
+    const odd = await call('POST', `/api/books/${plan.id}/elements`, { cookie: alice, body: { kind: '<script>', name: 'Odd' } });
+    assert.equal(odd.json.element.kind, 'character');
+    const list = (await call('GET', `/api/books/${plan.id}/elements`, { cookie: alice })).json.elements;
+    const m = list.find((e) => e.id === mira.id);
+    assert.deepEqual(m.appearsIn.sort(), [planChapters[0].id, planChapters[1].id].sort(), '“Mira” as a whole word, “the Captain” across formatting');
+    assert.deepEqual(list.find((e) => e.name === 'Port Ashen').appearsIn, [planChapters[0].id]);
+    assert.equal((await call('POST', `/api/books/${plan.id}/elements`, { cookie: alice, body: { name: '' } })).status, 400);
+    assert.equal((await call('POST', `/api/books/${plan.id}/elements`, { cookie: alice, body: { name: 'x'.repeat(121) } })).status, 400);
+    const u = await call('PATCH', `/api/elements/${mira.id}`, { cookie: alice, body: { summary: 'A pilot who flies', aliases: [] } });
+    assert.equal(u.status, 200, u.text);
+    assert.deepEqual(u.json.element.appearsIn, [], 'the full name alone is not in the text');
+  });
+
+  await test('another writer cannot read, add to, change or delete a story bible', async () => {
+    assert.equal((await call('GET', `/api/books/${plan.id}/elements`, { cookie: bob })).status, 404);
+    assert.equal((await call('POST', `/api/books/${plan.id}/elements`, { cookie: bob, body: { name: 'Spy' } })).status, 404);
+    assert.equal((await call('PATCH', `/api/elements/${mira.id}`, { cookie: bob, body: { name: 'Hacked' } })).status, 404);
+    assert.equal((await call('DELETE', `/api/elements/${mira.id}`, { cookie: bob })).status, 404);
+    assert.equal((await call('PATCH', `/api/elements/not-an-id`, { cookie: alice, body: { name: 'x' } })).status, 404);
+    assert.equal((await call('DELETE', `/api/elements/${mira.id}`, { cookie: alice })).status, 200);
+    assert.equal((await call('DELETE', `/api/elements/${mira.id}`, { cookie: alice })).status, 404);
+  });
+
+  await test('search across a book: case, whole words, and context', async () => {
+    await saveDoc(planChapters[2], [para('c1', 'The rain, the Rain, the rainbow.')]);
+    const q = (s) => call('GET', `/api/books/${plan.id}/search?${new URLSearchParams(s)}`, { cookie: alice });
+    assert.equal((await q({ q: 'rain' })).json.total, 3);
+    assert.equal((await q({ q: 'rain', wholeWord: '1' })).json.total, 2);
+    assert.equal((await q({ q: 'Rain', matchCase: '1' })).json.total, 1);
+    assert.equal((await q({ q: '.*' })).json.total, 0, 'searches are literal, never patterns');
+    const hit = (await q({ q: 'rainbow' })).json.results[0];
+    assert.equal(hit.chapterId, planChapters[2].id);
+    assert.equal(hit.match, 'rainbow');
+    assert.equal(hit.before, 'The rain, the Rain, the ');
+    assert.equal((await q({ q: 'x'.repeat(201) })).status, 400);
+    assert.equal((await call('GET', `/api/books/${plan.id}/search?q=rain`, { cookie: bob })).status, 404);
+  });
+
+  await test('replace keeps formatting, saves a version first, and bumps the chapter version', async () => {
+    await saveDoc(planChapters[3], [para('d1', 'so ', { x: 'dark', m: 2 }, ' and dark and darker')]);
+    const before = (await call('GET', `/api/chapters/${planChapters[3].id}`, { cookie: alice })).json.chapter;
+    const revs = (await call('GET', `/api/chapters/${planChapters[3].id}/revisions`, { cookie: alice })).json.revisions.length;
+    const r = await call('POST', `/api/books/${plan.id}/replace`, { cookie: alice, body: { find: 'dark', replace: 'light ', wholeWord: true } });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.count, 2);
+    const after = (await call('GET', `/api/chapters/${planChapters[3].id}`, { cookie: alice })).json.chapter;
+    assert.equal(after.version, before.version + 1);
+    assert.deepEqual(after.doc.blocks[0].r, [{ x: 'so ' }, { x: 'light ', m: 2 }, { x: ' and light  and darker' }]);
+    assert.equal((await call('GET', `/api/chapters/${planChapters[3].id}/revisions`, { cookie: alice })).json.revisions.length, revs + 1);
+    const one = await call('POST', `/api/books/${plan.id}/replace`, { cookie: alice, body: { find: 'rain', replace: 'snow', chapterId: planChapters[0].id } });
+    assert.equal(one.json.count, 0, 'only the chapter asked for');
+    assert.equal((await call('POST', `/api/books/${plan.id}/replace`, { cookie: alice, body: { find: 'rain', replace: 'x', chapterId: chapter.id } })).status, 404, 'a chapter of another book');
+    assert.equal((await call('POST', `/api/books/${plan.id}/replace`, { cookie: alice, body: { find: '', replace: 'x' } })).status, 400);
+    assert.equal((await call('POST', `/api/books/${plan.id}/replace`, { cookie: bob, body: { find: 'rain', replace: 'x' } })).status, 404);
+  });
+
+  await test('Word and EPUB downloads are real files', async () => {
+    for (const [format, type] of [['docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'], ['epub', 'application/epub+zip']]) {
+      const res = await fetch(`${base}/api/books/${plan.id}/export?format=${format}`, { headers: { Cookie: alice, 'X-Lekhira': '1' } });
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get('content-type'), type);
+      assert.match(res.headers.get('content-disposition'), new RegExp(`^attachment;.*\\.${format}`));
+      const buf = Buffer.from(await res.arrayBuffer());
+      assert.equal(buf.readUInt32LE(0), 0x04034b50, 'a zip file');
+      if (format === 'epub') assert.equal(buf.slice(30, 38).toString(), 'mimetype');
+      if (format === 'docx') {
+        const back = convert.importFile('Planned.docx', buf);
+        assert.equal(back.title, 'Planned');
+        assert.equal(back.chapters.length, planChapters.length);
+        assert.equal(back.chapters[0].doc.blocks[0].r.map((r) => r.x).join(''), 'Mira walked to Port Ashen. The miracle was small.');
+      }
+    }
+    assert.equal((await call('GET', `/api/books/${plan.id}/export?format=docx`, { cookie: bob })).status, 404);
+  });
+
+  const b64 = (s) => Buffer.from(s).toString('base64');
+  await test('import: a Markdown file becomes a book with its chapters', async () => {
+    const md = '# The Long Road\n\nIt began **here**, in *rain*.\n\n---\n\nLater.\n\n# Second\n\n> A quote.\n';
+    const r = await call('POST', '/api/import', { cookie: alice, body: { filename: 'road.md', data: b64(md) } });
+    assert.equal(r.status, 201, r.text);
+    assert.equal(r.json.added, 2);
+    const chs = (await call('GET', `/api/books/${r.json.book.id}`, { cookie: alice })).json.chapters;
+    assert.deepEqual(chs.map((c) => c.title), ['The Long Road', 'Second']);
+    const doc = (await call('GET', `/api/chapters/${chs[0].id}`, { cookie: alice })).json.chapter.doc;
+    assert.deepEqual(doc.blocks[0].r, [{ x: 'It began ' }, { x: 'here', m: 1 }, { x: ', in ' }, { x: 'rain', m: 2 }, { x: '.' }]);
+    assert.equal(doc.blocks[1].t, 'break');
+    await call('DELETE', `/api/books/${r.json.book.id}`, { cookie: alice });
+  });
+
+  await test('import: chapters can be added to an open book, but only your own', async () => {
+    const txt = 'Chapter 9\n\nA new start.\n\nChapter 10\n\nThe end.';
+    const r = await call('POST', '/api/import', { cookie: alice, body: { filename: 'more.txt', data: b64(txt), bookId: plan.id } });
+    assert.equal(r.status, 201, r.text);
+    assert.equal(r.json.chapters.length, planChapters.length + 2);
+    assert.deepEqual(r.json.chapters.slice(-2).map((c) => c.title), ['Chapter 9', 'Chapter 10']);
+    assert.equal((await call('POST', '/api/import', { cookie: bob, body: { filename: 'x.txt', data: b64('hi'), bookId: plan.id } })).status, 404);
+  });
+
+  await test('import refuses bad, encrypted, oversized and crafted files', async () => {
+    const post = (filename, data) => call('POST', '/api/import', { cookie: alice, body: { filename, data } });
+    assert.equal((await post('a.pdf', b64('%PDF'))).status, 400);
+    assert.equal((await post('a.txt', 'not base64 !!')).status, 400);
+    assert.equal((await post('a.txt', '')).status, 400);
+    assert.equal((await post('a.txt', b64('   \n\n  '))).status, 400);
+    assert.equal((await post('a.docx', b64('PK not really a zip'))).status, 400);
+    // A zip whose directory points outside the file.
+    const good = convert.zip([{ name: 'word/document.xml', data: Buffer.from('<w:document/>') }]);
+    const bent = Buffer.from(good);
+    const cd = bent.lastIndexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+    bent.writeUInt32LE(0x7fffffff, cd + 42);
+    assert.equal((await post('a.docx', bent.toString('base64'))).status, 400);
+    // A zip bomb: 80 MB of nothing, a few KB compressed.
+    const bomb = convert.zip([{ name: 'word/document.xml', data: Buffer.alloc(80 * 1024 * 1024, 0x20) }]);
+    assert.ok(bomb.length < 200 * 1024);
+    const r = await post('bomb.docx', bomb.toString('base64'));
+    assert.ok(r.status === 413 || r.status === 400, `got ${r.status}`);
+    const big = await call('POST', '/api/import', { cookie: alice, raw: JSON.stringify({ filename: 'a.txt', data: 'A'.repeat(23 * 1024 * 1024) }), headers: { 'Content-Type': 'application/json' } });
+    assert.equal(big.status, 413);
+    const ok = await call('GET', '/api/me', { cookie: alice });
+    assert.equal(ok.status, 200, 'the server is still well');
+  });
+
   await test('version history keeps and restores earlier text', async () => {
     const v = await call('GET', `/api/chapters/${chapter.id}/revisions`, { cookie: alice });
     assert.ok(v.json.revisions.length >= 1);
@@ -262,13 +446,14 @@ function rawRequest(path, headers) {
   });
 
   await test('trash, restore and permanent delete', async () => {
+    const inTrash = (await call('GET', '/api/trash', { cookie: alice })).json.books.length;
     const nb = await call('POST', '/api/books', { cookie: alice, body: { title: 'Scratch' } });
     const id = nb.json.book.id;
     assert.equal((await call('DELETE', `/api/books/${id}`, { cookie: alice })).status, 200);
-    assert.equal((await call('GET', '/api/trash', { cookie: alice })).json.books.length, 1);
+    assert.equal((await call('GET', '/api/trash', { cookie: alice })).json.books.length, inTrash + 1);
     assert.equal((await call('POST', `/api/books/${id}/destroy`, { cookie: alice, body: { confirm: 'wrong' } })).status, 400);
     assert.equal((await call('POST', `/api/books/${id}/destroy`, { cookie: alice, body: { confirm: 'Scratch' } })).status, 200);
-    assert.equal((await call('GET', '/api/trash', { cookie: alice })).json.books.length, 0);
+    assert.equal((await call('GET', '/api/trash', { cookie: alice })).json.books.length, inTrash);
   });
 
   await test('account deletion needs the password and removes everything', async () => {

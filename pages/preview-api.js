@@ -31,12 +31,16 @@
     try { return JSON.parse(localStorage.getItem(DB_KEY)) || null; } catch { return null; }
   }
   let db = load() || { users: [], books: [], chapters: [], revisions: [], log: {} };
+  // Filled in by pages/build.js from server/templates.js.
+  const TEMPLATES = '__TEMPLATES__';
+  const KINDS = new Set(['character', 'place', 'object', 'lore', 'note']);
   function commit() {
     try { localStorage.setItem(DB_KEY, JSON.stringify(db)); }
     catch { fail(507, 'This browser is out of space for the preview. Export your book, then delete some books.'); }
   }
   // Another tab may have saved; always work from the latest copy.
-  const refresh = () => { db = load() || db; };
+  const refresh = () => { db = load() || db; db.elements = db.elements || []; };
+  db.elements = db.elements || [];
 
   // ---------- documents (as server/doc.js) ----------
   function blockId() { return newId(6); }
@@ -103,7 +107,88 @@
     return out.join('\n');
   }
 
+  // ---------- find & replace (as server/doc.js) ----------
+  function finder(query, { matchCase = false, wholeWord = false } = {}) {
+    const q = String(query || '').replace(STRIP, '').replace(/\r\n?|\n/g, ' ');
+    if (!q) return null;
+    const esc = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const src = wholeWord ? `(?<![\\p{L}\\p{N}_])${esc}(?![\\p{L}\\p{N}_])` : esc;
+    return new RegExp(src, `gu${matchCase ? '' : 'i'}`);
+  }
+  function search(doc, re, limit = 1000) {
+    const out = [];
+    for (const b of doc.blocks) {
+      if (b.t === 'break') continue;
+      const t = blockText(b);
+      re.lastIndex = 0;
+      let m;
+      while ((m = re.exec(t)) && out.length < limit) {
+        if (!m[0]) { re.lastIndex++; continue; }
+        out.push({ blockId: b.id, offset: m.index, length: m[0].length, before: t.slice(Math.max(0, m.index - 48), m.index), match: m[0], after: t.slice(m.index + m[0].length, m.index + m[0].length + 48) });
+      }
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+  function replaceIn(doc, re, withText) {
+    const rep = String(withText).replace(STRIP, '').replace(/\r\n?|\n/g, ' ');
+    let count = 0;
+    const blocks = doc.blocks.map((b) => {
+      if (b.t === 'break') return b;
+      const t = blockText(b);
+      re.lastIndex = 0;
+      if (!re.test(t)) return b;
+      const marks = [];
+      for (const r of b.r) for (let i = 0; i < r.x.length; i++) marks.push(r.m || 0);
+      let out = '';
+      const om = [];
+      let last = 0;
+      re.lastIndex = 0;
+      let m;
+      while ((m = re.exec(t))) {
+        if (!m[0]) { re.lastIndex++; continue; }
+        out += t.slice(last, m.index);
+        for (let i = last; i < m.index; i++) om.push(marks[i]);
+        out += rep;
+        for (let i = 0; i < rep.length; i++) om.push(marks[m.index]);
+        last = m.index + m[0].length;
+        count++;
+      }
+      out += t.slice(last);
+      for (let i = last; i < t.length; i++) om.push(marks[i]);
+      const runs = [];
+      for (let i = 0; i < out.length; i++) {
+        const prev = runs[runs.length - 1];
+        if (prev && (prev.m || 0) === om[i]) prev.x += out[i];
+        else runs.push(om[i] ? { x: out[i], m: om[i] } : { x: out[i] });
+      }
+      return { ...b, r: runs };
+    });
+    return { doc: { ...doc, blocks }, count };
+  }
+
   // ---------- checks (as server/routes.js) ----------
+  function longText(v, field, max) {
+    if (v === undefined || v === null) v = '';
+    if (typeof v !== 'string') fail(400, `The ${field} could not be read.`, { field });
+    const s = v.replace(/\r\n?/g, '\n').replace(STRIP, '').replace(/[ \t]+\n/g, '\n').trimEnd();
+    if (s.length > max) fail(400, `Please keep the ${field} under ${max.toLocaleString('en')} characters.`, { field });
+    return s;
+  }
+  function deadlineDate(v) {
+    if (v === '' || v === null) return '';
+    const bad = () => fail(400, 'Choose a finish date.', { field: 'deadline' });
+    if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v) || Number.isNaN(Date.parse(v + 'T12:00:00Z'))) bad();
+    if (new Date(v + 'T12:00:00Z').toISOString().slice(0, 10) !== v) bad();
+    const year = Number(v.slice(0, 4));
+    if (year < 2000 || year > new Date().getUTCFullYear() + 20) fail(400, 'Choose a finish date within the next twenty years.', { field: 'deadline' });
+    return v;
+  }
+  function aliasList(v) {
+    const raw = Array.isArray(v) ? v.join(',') : v;
+    const list = text(raw ?? '', 'other names', 600).split(',').map((x) => x.trim()).filter(Boolean);
+    return [...new Set(list)].slice(0, 20);
+  }
   function text(v, field, max, { required = false, fallback = '' } = {}) {
     if (v === undefined || v === null) { if (required) fail(400, `Please add a ${field}.`, { field }); return fallback; }
     if (typeof v !== 'string') fail(400, `The ${field} could not be read.`, { field });
@@ -174,9 +259,9 @@
     return utcDay();
   }
   const bookChapters = (bookId) => db.chapters.filter((c) => c.bookId === bookId).sort((a, b) => a.position - b.position);
-  const chapterMeta = (c) => ({ id: c.id, title: c.title, status: c.status, words: c.words, version: c.version, position: c.position, updatedAt: c.updatedAt });
+  const chapterMeta = (c) => ({ id: c.id, title: c.title, status: c.status, words: c.words, version: c.version, position: c.position, synopsis: c.synopsis || '', updatedAt: c.updatedAt });
   function bookRow(b, withCounts) {
-    const out = { id: b.id, title: b.title, subtitle: b.subtitle, author: b.author, wordGoal: b.wordGoal, cover: b.cover, createdAt: b.createdAt, updatedAt: b.updatedAt, deletedAt: b.deletedAt ?? null };
+    const out = { id: b.id, title: b.title, subtitle: b.subtitle, author: b.author, wordGoal: b.wordGoal, cover: b.cover, deadline: b.deadline || '', createdAt: b.createdAt, updatedAt: b.updatedAt, deletedAt: b.deletedAt ?? null };
     if (withCounts) { const ch = bookChapters(b.id); out.chapters = ch.length; out.words = ch.reduce((n, c) => n + c.words, 0); }
     return out;
   }
@@ -191,10 +276,10 @@
     return c;
   }
   const touch = (bookId) => { const b = db.books.find((x) => x.id === bookId); if (b) b.updatedAt = Date.now(); };
-  function insertChapter(u, bookId, title, position, doc) {
+  function insertChapter(u, bookId, title, position, doc, synopsis = '') {
     const { doc: clean, words } = cleanDoc(doc || emptyDoc());
     const now = Date.now();
-    const c = { id: newId(), bookId, userId: u.id, title, position, status: 'draft', doc: clean, words, version: 1, createdAt: now, updatedAt: now };
+    const c = { id: newId(), bookId, userId: u.id, title, position, status: 'draft', doc: clean, words, version: 1, synopsis, notes: '', createdAt: now, updatedAt: now };
     db.chapters.push(c);
     return c;
   }
@@ -203,7 +288,7 @@
     const now = Date.now();
     const b = { id: newId(), userId: u.id, title, subtitle: '', author, wordGoal: 0, cover, createdAt: now, updatedAt: now, deletedAt: null };
     db.books.push(b);
-    chapters.forEach((c, i) => insertChapter(u, b.id, c.title, i, c.doc));
+    chapters.forEach((c, i) => insertChapter(u, b.id, c.title, i, c.doc, c.synopsis));
     return b;
   }
   function sampleDoc() {
@@ -291,6 +376,7 @@
     db.books = db.books.filter((x) => x.userId !== u.id);
     db.chapters = db.chapters.filter((x) => x.userId !== u.id);
     db.revisions = db.revisions.filter((x) => x.userId !== u.id);
+    db.elements = db.elements.filter((x) => x.userId !== u.id);
     delete db.log[u.id];
     localStorage.removeItem(SESSION_KEY);
     return { ok: true };
@@ -305,7 +391,13 @@
 
   on('GET', '/api/books', (q, b, u) => ({ books: db.books.filter((x) => x.userId === u.id && !x.deletedAt).sort((a, c) => c.updatedAt - a.updatedAt).map((x) => bookRow(x, true)) }));
   on('GET', '/api/trash', (q, b, u) => ({ books: db.books.filter((x) => x.userId === u.id && x.deletedAt).sort((a, c) => c.deletedAt - a.deletedAt).map((x) => bookRow(x, true)) }));
-  on('POST', '/api/books', (q, body, u) => ({ book: bookRow(createBook(u, { title: text(body.title, 'title', 200, { required: true }), author: u.name, cover: COVERS.has(body.cover) ? body.cover : 'gold' }, [{ title: 'Chapter One' }])) }));
+  on('POST', '/api/books', (q, body, u) => {
+    const plan = (Array.isArray(TEMPLATES) && TEMPLATES.find((t) => t.id === body.template)) || { chapters: [['Chapter One', '']] };
+    return { book: bookRow(createBook(u, { title: text(body.title, 'title', 200, { required: true }), author: u.name, cover: COVERS.has(body.cover) ? body.cover : 'gold' }, plan.chapters.map(([title, synopsis]) => ({ title, synopsis })))) };
+  });
+  on('GET', '/api/templates', () => ({ templates: (Array.isArray(TEMPLATES) ? TEMPLATES : []).map((t) => ({ id: t.id, name: t.name, kind: t.kind, blurb: t.blurb, chapters: t.chapters.map(([title]) => title) })) }));
+  const needsFullServer = () => fail(501, 'Word and EPUB files need the full Lekhira Writes server, coming soon. In this preview, use Markdown, plain text or Print.');
+  on('POST', '/api/import', needsFullServer);
   on('GET', '/api/books/:id', (q, b, u, p) => { const bk = ownBook(u, p.id); return { book: bookRow(bk), chapters: bookChapters(bk.id).map(chapterMeta) }; });
   on('PATCH', '/api/books/:id', (q, body, u, p) => {
     const bk = ownBook(u, p.id);
@@ -314,6 +406,7 @@
     if (body.author !== undefined) bk.author = text(body.author, 'author name', 120);
     if (body.wordGoal !== undefined) bk.wordGoal = int(body.wordGoal, 'word goal', 0, 2000000);
     if (COVERS.has(body.cover)) bk.cover = body.cover;
+    if (body.deadline !== undefined) bk.deadline = deadlineDate(body.deadline);
     bk.updatedAt = Date.now();
     return { book: bookRow(bk) };
   });
@@ -327,6 +420,7 @@
     db.books = db.books.filter((x) => x.id !== bk.id);
     db.chapters = db.chapters.filter((c) => !ids.has(c.id));
     db.revisions = db.revisions.filter((r) => !ids.has(r.chapterId));
+    db.elements = db.elements.filter((e) => e.bookId !== bk.id);
     return { ok: true };
   });
   on('GET', '/api/books/:id/export', (q, b, u, p) => {
@@ -335,8 +429,99 @@
     const format = q.get('format');
     if (format === 'md') return file(ch.map((c) => chapterToMarkdown(c.title, c.doc)).join('\n'), 'text/markdown', `${bk.title}.md`);
     if (format === 'txt') return file([bk.title.toUpperCase(), bk.subtitle, bk.author ? `by ${bk.author}` : '', '', ''].join('\n') + ch.map((c) => chapterToText(c.title, c.doc)).join('\n\n'), 'text/plain', `${bk.title}.txt`);
-    if (format === 'json') return { book: bookRow(bk), chapters: ch.map((c) => ({ id: c.id, title: c.title, status: c.status, doc: c.doc })) };
+    if (format === 'json') return { book: bookRow(bk), chapters: ch.map((c) => ({ id: c.id, title: c.title, status: c.status, synopsis: c.synopsis || '', doc: c.doc })) };
+    if (format === 'docx' || format === 'epub') return needsFullServer();
     return fail(400, 'Choose Markdown or plain text.');
+  });
+
+  // ---------- story bible (as server/story.js) ----------
+  const elementRow = (e) => ({ id: e.id, kind: e.kind, name: e.name, aliases: e.aliases, summary: e.summary, body: e.body, createdAt: e.createdAt, updatedAt: e.updatedAt });
+  function appearsIn(e, chapters) {
+    const names = [e.name, ...e.aliases].map((n) => n.toLowerCase()).filter((n) => n.length >= 2);
+    return chapters.filter((c) => {
+      const t = c.doc.blocks.map(blockText).join('\n').toLowerCase();
+      return names.some((n) => t.includes(n) && finder(n, { matchCase: true, wholeWord: true }).test(t));
+    }).map((c) => c.id);
+  }
+  function ownElement(u, id) {
+    const e = db.elements.find((x) => x.id === id && x.userId === u.id);
+    if (!e || db.books.find((b) => b.id === e.bookId).deletedAt) fail(404, 'That entry was not found.');
+    return e;
+  }
+  on('GET', '/api/books/:id/elements', (q, b, u, p) => {
+    const bk = ownBook(u, p.id);
+    const ch = bookChapters(bk.id);
+    return { elements: db.elements.filter((e) => e.bookId === bk.id).sort((a, c) => a.kind.localeCompare(c.kind) || a.name.localeCompare(c.name)).map((e) => ({ ...elementRow(e), appearsIn: appearsIn(e, ch) })) };
+  });
+  on('POST', '/api/books/:id/elements', (q, body, u, p) => {
+    const bk = ownBook(u, p.id);
+    if (db.elements.filter((e) => e.bookId === bk.id).length >= 1000) fail(403, 'A book can have up to 1000 story bible entries.');
+    const now = Date.now();
+    const e = { id: newId(), bookId: bk.id, userId: u.id, kind: KINDS.has(body.kind) ? body.kind : 'character', name: text(body.name, 'name', 120, { required: true }), aliases: aliasList(body.aliases), summary: text(body.summary, 'summary', 300), body: longText(body.body, 'notes', 20000), createdAt: now, updatedAt: now };
+    db.elements.push(e);
+    touch(bk.id);
+    return { element: { ...elementRow(e), appearsIn: [] } };
+  });
+  on('PATCH', '/api/elements/:id', (q, body, u, p) => {
+    const e = ownElement(u, p.id);
+    if (body.kind !== undefined && KINDS.has(body.kind)) e.kind = body.kind;
+    if (body.name !== undefined) e.name = text(body.name, 'name', 120, { required: true });
+    if (body.aliases !== undefined) e.aliases = aliasList(body.aliases);
+    if (body.summary !== undefined) e.summary = text(body.summary, 'summary', 300);
+    if (body.body !== undefined) e.body = longText(body.body, 'notes', 20000);
+    e.updatedAt = Date.now();
+    return { element: { ...elementRow(e), appearsIn: appearsIn(e, bookChapters(e.bookId)) } };
+  });
+  on('DELETE', '/api/elements/:id', (q, b, u, p) => {
+    const e = ownElement(u, p.id);
+    db.elements = db.elements.filter((x) => x.id !== e.id);
+    return { ok: true };
+  });
+
+  // ---------- find & replace across a book ----------
+  function findOpts(get) {
+    const query = get('q') ?? get('find');
+    if (typeof query !== 'string' || query.length > 200) fail(400, 'Please search for something shorter.', { field: 'find' });
+    const on_ = (v) => v === true || v === '1' || v === 'true';
+    return { query, opts: { matchCase: on_(get('matchCase')), wholeWord: on_(get('wholeWord')) } };
+  }
+  on('GET', '/api/books/:id/search', (q, b, u, p) => {
+    const bk = ownBook(u, p.id);
+    const { query, opts } = findOpts((k) => q.get(k));
+    const re = finder(query, opts);
+    if (!re) return { results: [], total: 0 };
+    const results = [];
+    let total = 0;
+    for (const c of bookChapters(bk.id)) {
+      const hits = search(c.doc, re, 5000);
+      total += hits.length;
+      for (const h of hits) if (results.length < 500) results.push({ chapterId: c.id, chapterTitle: c.title, ...h });
+    }
+    return { results, total };
+  });
+  on('POST', '/api/books/:id/replace', (q, body, u, p) => {
+    const bk = ownBook(u, p.id);
+    const { query, opts } = findOpts((k) => body[k]);
+    const re = finder(query, opts);
+    if (!re) fail(400, 'Type what to find first.', { field: 'find' });
+    const withText = body.replace ?? '';
+    if (typeof withText !== 'string' || withText.length > 200) fail(400, 'Please keep the replacement under 200 characters.', { field: 'replace' });
+    const list = bookChapters(bk.id).filter((c) => body.chapterId === undefined || c.id === body.chapterId);
+    if (body.chapterId !== undefined && !list.length) fail(404, 'That chapter was not found.');
+    const now = Date.now();
+    let count = 0;
+    const changed = [];
+    for (const c of list) {
+      const out = replaceIn(c.doc, re, withText);
+      if (!out.count) continue;
+      const { doc, words } = cleanDoc(out.doc);
+      addRevision(c, now);
+      Object.assign(c, { doc, words, version: c.version + 1, updatedAt: now });
+      count += out.count;
+      changed.push({ id: c.id, version: c.version, words });
+    }
+    if (changed.length) touch(bk.id);
+    return { count, chapters: changed };
   });
 
   on('POST', '/api/books/:id/chapters', (q, body, u, p) => {
@@ -360,7 +545,7 @@
     touch(bk.id);
     return { chapters: bookChapters(bk.id).map(chapterMeta) };
   });
-  on('GET', '/api/chapters/:id', (q, b, u, p) => { const c = ownChapter(u, p.id); return { chapter: { ...chapterMeta(c), bookId: c.bookId, doc: c.doc } }; });
+  on('GET', '/api/chapters/:id', (q, b, u, p) => { const c = ownChapter(u, p.id); return { chapter: { ...chapterMeta(c), bookId: c.bookId, notes: c.notes || '', doc: c.doc } }; });
   on('PUT', '/api/chapters/:id', (q, body, u, p) => {
     const c = ownChapter(u, p.id);
     if (body.force !== true && body.baseVersion !== c.version) fail(409, 'This chapter was changed in another tab or device.', { conflict: { version: c.version, updatedAt: c.updatedAt, words: c.words } });
@@ -384,8 +569,10 @@
     const c = ownChapter(u, p.id);
     if (body.title !== undefined) c.title = text(body.title, 'chapter title', 200, { required: true });
     if (body.status !== undefined && STATUSES.has(body.status)) c.status = body.status;
+    if (body.synopsis !== undefined) c.synopsis = longText(body.synopsis, 'synopsis', 2000);
+    if (body.notes !== undefined) c.notes = longText(body.notes, 'notes', 20000);
     touch(c.bookId);
-    return { chapter: chapterMeta(c) };
+    return { chapter: { ...chapterMeta(c), notes: c.notes || '' } };
   });
   on('DELETE', '/api/chapters/:id', (q, b, u, p) => {
     const c = ownChapter(u, p.id);

@@ -5,6 +5,9 @@
 const auth = require('./auth');
 const { HttpError, limit, newId, isId } = require('./security');
 const docs = require('./doc');
+const story = require('./story');
+const templates = require('./templates');
+const convert = require('./convert');
 
 const LIMITS = { books: 200, chapters: 500, revisionsPerChapter: 30, revisionEveryMs: 10 * 60 * 1000 };
 const STATUSES = new Set(['idea', 'draft', 'revise', 'done']);
@@ -38,6 +41,15 @@ function int(v, field, min, max) {
 }
 
 function utcDay(d = new Date()) { return d.toISOString().slice(0, 10); }
+// A finish-by date for a book: YYYY-MM-DD within the next 20 years, or '' for none.
+function deadlineDate(v) {
+  if (v === '' || v === null) return '';
+  if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v) || Number.isNaN(Date.parse(v + 'T12:00:00Z'))) throw new HttpError(400, 'Choose a finish date.', { field: 'deadline' });
+  if (new Date(v + 'T12:00:00Z').toISOString().slice(0, 10) !== v) throw new HttpError(400, 'Choose a finish date.', { field: 'deadline' });
+  const year = Number(v.slice(0, 4));
+  if (year < 2000 || year > new Date().getUTCFullYear() + 20) throw new HttpError(400, 'Choose a finish date within the next twenty years.', { field: 'deadline' });
+  return v;
+}
 // The writer's own calendar day (sent by the browser) if it is within a day of ours.
 function writerDay(v) {
   if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)) {
@@ -70,13 +82,13 @@ function publicUser(u) {
 
 function bookRow(r) {
   return {
-    id: r.id, title: r.title, subtitle: r.subtitle, author: r.author, wordGoal: r.word_goal, cover: r.cover,
+    id: r.id, title: r.title, subtitle: r.subtitle, author: r.author, wordGoal: r.word_goal, cover: r.cover, deadline: r.deadline || '',
     createdAt: r.created_at, updatedAt: r.updated_at, deletedAt: r.deleted_at ?? null,
     chapters: r.chapters ?? undefined, words: r.words ?? undefined,
   };
 }
 function chapterMeta(r) {
-  return { id: r.id, title: r.title, status: r.status, words: r.words, version: r.version, position: r.position, updatedAt: r.updated_at };
+  return { id: r.id, title: r.title, status: r.status, words: r.words, version: r.version, position: r.position, synopsis: r.synopsis || '', updatedAt: r.updated_at };
 }
 
 async function ownBook(db, userId, bookId, { includeDeleted = false } = {}) {
@@ -95,15 +107,15 @@ async function ownChapter(db, userId, chapterId) {
 async function touchBook(db, bookId) { await db.run('UPDATE books SET updated_at = ? WHERE id = ?', Date.now(), bookId); }
 
 async function chapterList(db, bookId) {
-  return (await db.all('SELECT id, title, status, words, version, position, updated_at FROM chapters WHERE book_id = ? ORDER BY position', bookId)).map(chapterMeta);
+  return (await db.all('SELECT id, title, status, words, version, position, synopsis, updated_at FROM chapters WHERE book_id = ? ORDER BY position', bookId)).map(chapterMeta);
 }
 
-async function insertChapter(db, userId, bookId, title, position, doc) {
+async function insertChapter(db, userId, bookId, title, position, doc, synopsis = '') {
   const id = newId();
   const now = Date.now();
   const { doc: clean, words } = docs.cleanDoc(doc || docs.emptyDoc());
-  await db.run(`INSERT INTO chapters (id, book_id, user_id, title, position, status, doc, words, version, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, 1, ?, ?)`, id, bookId, userId, title, position, JSON.stringify(clean), words, now, now);
+  await db.run(`INSERT INTO chapters (id, book_id, user_id, title, position, status, doc, words, version, synopsis, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, 1, ?, ?, ?)`, id, bookId, userId, title, position, JSON.stringify(clean), words, synopsis, now, now);
   return id;
 }
 
@@ -113,7 +125,7 @@ async function createBook(db, userId, { title, subtitle = '', author = '', cover
   const id = newId();
   const now = Date.now();
   await db.run('INSERT INTO books (id, user_id, title, subtitle, author, cover, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', id, userId, title, subtitle, author, cover, now, now);
-  for (const [i, c] of chapters.entries()) await insertChapter(db, userId, id, c.title, i, c.doc);
+  for (const [i, c] of chapters.entries()) await insertChapter(db, userId, id, c.title, i, c.doc, c.synopsis);
   return id;
 }
 
@@ -150,6 +162,8 @@ async function stats(db, userId, today) {
 // ---------- routes ----------
 function register(r, ctx) {
   const { db, limiter, cookies, accounts } = ctx;
+
+  story.register(r, { db, limiter, ownBook });
 
   // --- account ---
   r.post('/api/auth/signup', { auth: false }, async (req, res, body) => {
@@ -260,8 +274,10 @@ function register(r, ctx) {
     for (const b of await db.all('SELECT * FROM books WHERE user_id = ? ORDER BY created_at', u.id)) {
       books.push({
         ...bookRow(b),
-        chapters: (await db.all('SELECT id, title, status, position, doc, words, updated_at FROM chapters WHERE book_id = ? ORDER BY position', b.id))
-          .map((c) => ({ id: c.id, title: c.title, status: c.status, words: c.words, updatedAt: c.updated_at, doc: JSON.parse(c.doc) })),
+        chapters: (await db.all('SELECT id, title, status, position, synopsis, notes, doc, words, updated_at FROM chapters WHERE book_id = ? ORDER BY position', b.id))
+          .map((c) => ({ id: c.id, title: c.title, status: c.status, words: c.words, synopsis: c.synopsis, notes: c.notes, updatedAt: c.updated_at, doc: JSON.parse(c.doc) })),
+        storyBible: (await db.all('SELECT kind, name, aliases, summary, body, updated_at FROM elements WHERE book_id = ? ORDER BY kind, name', b.id))
+          .map((e) => ({ kind: e.kind, name: e.name, aliases: e.aliases ? e.aliases.split(', ') : [], summary: e.summary, notes: e.body, updatedAt: e.updated_at })),
       });
     }
     const payload = {
@@ -293,7 +309,9 @@ function register(r, ctx) {
     limit(limiter, `create:${req.user.id}`, 60, 3600_000);
     const title = text(body.title, 'title', 200, { required: true });
     const cover = COVERS.has(body.cover) ? body.cover : 'gold';
-    const id = await db.tx(async (t) => await createBook(t, req.user.id, { title, author: req.user.name, cover }, [{ title: 'Chapter One' }]));
+    const plan = templates.get(typeof body.template === 'string' ? body.template : 'blank');
+    const chapters = plan.chapters.map(([t, synopsis]) => ({ title: t, synopsis }));
+    const id = await db.tx(async (t) => await createBook(t, req.user.id, { title, author: req.user.name, cover }, chapters));
     return { status: 201, body: { book: bookRow(await db.get('SELECT * FROM books WHERE id = ?', id)) } };
   });
 
@@ -309,7 +327,8 @@ function register(r, ctx) {
     const author = body.author !== undefined ? text(body.author, 'author name', 120) : b.author;
     const goal = body.wordGoal !== undefined ? int(body.wordGoal, 'word goal', 0, 2_000_000) : b.word_goal;
     const cover = body.cover !== undefined && COVERS.has(body.cover) ? body.cover : b.cover;
-    await db.run('UPDATE books SET title = ?, subtitle = ?, author = ?, word_goal = ?, cover = ?, updated_at = ? WHERE id = ?', title, subtitle, author, goal, cover, Date.now(), b.id);
+    const deadline = body.deadline !== undefined ? deadlineDate(body.deadline) : b.deadline;
+    await db.run('UPDATE books SET title = ?, subtitle = ?, author = ?, word_goal = ?, cover = ?, deadline = ?, updated_at = ? WHERE id = ?', title, subtitle, author, goal, cover, deadline, Date.now(), b.id);
     return { book: bookRow(await db.get('SELECT * FROM books WHERE id = ?', b.id)) };
   });
 
@@ -349,15 +368,112 @@ function register(r, ctx) {
       const body = chapters.map((c) => docs.chapterToText(c.title, JSON.parse(c.doc))).join('\n\n');
       return { raw: head + body, type: 'text/plain; charset=utf-8', disposition: filename(b.title, 'txt') };
     }
+    if (format === 'docx' || format === 'epub') {
+      const parsed = chapters.map((c) => ({ title: c.title, doc: JSON.parse(c.doc) }));
+      const book = { id: b.id, title: b.title, subtitle: b.subtitle, author: b.author };
+      return format === 'docx'
+        ? { raw: convert.toDocx(book, parsed), type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', disposition: filename(b.title, 'docx') }
+        : { raw: convert.toEpub(book, parsed), type: 'application/epub+zip', disposition: filename(b.title, 'epub') };
+    }
     if (format === 'json') {
       // Whole book with its structure, for printing or moving to Lekhira Studio.
       return {
         book: bookRow(b),
-        chapters: (await db.all('SELECT id, title, status, doc FROM chapters WHERE book_id = ? ORDER BY position', b.id))
-          .map((c) => ({ id: c.id, title: c.title, status: c.status, doc: JSON.parse(c.doc) })),
+        chapters: (await db.all('SELECT id, title, status, synopsis, doc FROM chapters WHERE book_id = ? ORDER BY position', b.id))
+          .map((c) => ({ id: c.id, title: c.title, status: c.status, synopsis: c.synopsis, doc: JSON.parse(c.doc) })),
       };
     }
-    throw new HttpError(400, 'Choose Markdown or plain text.');
+    throw new HttpError(400, 'Choose Word, EPUB, Markdown or plain text.');
+  });
+
+  // --- templates, import ---
+  r.get('/api/templates', {}, async () => ({ templates: templates.list() }));
+
+  // A file to read into a new book, or into an open one as new chapters. Sent as base64
+  // inside JSON, so it goes through the same checks as every other request.
+  r.post('/api/import', { bodyLimit: 22 * 1024 * 1024 }, async (req, res, body) => {
+    limit(limiter, `import:${req.user.id}`, 20, 3600_000, 'That’s a lot of imports. Please wait a little and try again.');
+    const name = text(body.filename, 'file name', 255, { required: true });
+    if (typeof body.data !== 'string' || !/^[A-Za-z0-9+/]*={0,2}$/.test(body.data)) throw new HttpError(400, 'The file could not be read.');
+    const buf = Buffer.from(body.data, 'base64');
+    if (!buf.length) throw new HttpError(400, 'That file is empty.');
+    if (buf.length > 15 * 1024 * 1024) throw new HttpError(413, 'Please choose a file under 15 MB.');
+    const parsed = convert.importFile(name, buf);
+    // Titles come from the file: clean them like any other title.
+    for (const c of parsed.chapters) c.title = text(String(c.title || '').slice(0, 200), 'chapter title', 200, { fallback: 'Untitled chapter' }) || 'Untitled chapter';
+    parsed.title = text(String(parsed.title || name.replace(/\.[^.]+$/, '')).slice(0, 200), 'title', 200) || 'Imported book';
+    if (body.bookId !== undefined) {
+      const b = await ownBook(db, req.user.id, body.bookId);
+      const count = (await db.get('SELECT COUNT(*) n FROM chapters WHERE book_id = ?', b.id)).n;
+      if (count + parsed.chapters.length > LIMITS.chapters) throw new HttpError(403, `A book can have up to ${LIMITS.chapters} chapters.`);
+      await db.tx(async (t) => {
+        for (const [i, c] of parsed.chapters.entries()) await insertChapter(t, req.user.id, b.id, c.title, count + i, c.doc);
+        await touchBook(t, b.id);
+      });
+      return { status: 201, body: { book: bookRow(await db.get('SELECT * FROM books WHERE id = ?', b.id)), chapters: await chapterList(db, b.id), added: parsed.chapters.length } };
+    }
+    if (parsed.chapters.length > LIMITS.chapters) throw new HttpError(403, `A book can have up to ${LIMITS.chapters} chapters.`);
+    const id = await db.tx(async (t) => await createBook(t, req.user.id, { title: parsed.title, author: req.user.name, cover: [...COVERS][Math.floor(Math.random() * COVERS.size)] }, parsed.chapters));
+    return { status: 201, body: { book: bookRow(await db.get('SELECT * FROM books WHERE id = ?', id)), added: parsed.chapters.length } };
+  });
+
+  // --- find and replace across a book ---
+  function findOptions(src) {
+    const get = (k) => (typeof src.get === 'function' ? src.get(k) : src[k]);
+    const q = get('q') ?? get('find');
+    if (typeof q !== 'string' || q.length > 200) throw new HttpError(400, 'Please search for something shorter.', { field: 'find' });
+    const truthy = (v) => v === true || v === '1' || v === 'true';
+    return { q, opts: { matchCase: truthy(get('matchCase')), wholeWord: truthy(get('wholeWord')) } };
+  }
+
+  r.get('/api/books/:id/search', {}, async (req) => {
+    const b = await ownBook(db, req.user.id, req.params.id);
+    limit(limiter, `search:${req.user.id}`, 120, 60_000);
+    const { q, opts } = findOptions(req.query);
+    const re = docs.finder(q, opts);
+    if (!re) return { results: [], total: 0 };
+    const results = [];
+    let total = 0;
+    for (const c of await db.all('SELECT id, title, doc FROM chapters WHERE book_id = ? ORDER BY position', b.id)) {
+      const hits = docs.search(JSON.parse(c.doc), re, 5000);
+      total += hits.length;
+      for (const h of hits) if (results.length < 500) results.push({ chapterId: c.id, chapterTitle: c.title, ...h });
+    }
+    return { results, total };
+  });
+
+  // Replaces in every chapter (or one). Each changed chapter keeps its old text as a version.
+  r.post('/api/books/:id/replace', {}, async (req, res, body) => {
+    const b = await ownBook(db, req.user.id, req.params.id);
+    limit(limiter, `replace:${req.user.id}`, 60, 3600_000);
+    const { q, opts } = findOptions(body);
+    const re = docs.finder(q, opts);
+    if (!re) throw new HttpError(400, 'Type what to find first.', { field: 'find' });
+    const withText = body.replace ?? '';
+    if (typeof withText !== 'string' || withText.length > 200) throw new HttpError(400, 'Please keep the replacement under 200 characters.', { field: 'replace' });
+    if (body.chapterId !== undefined && !isId(body.chapterId)) throw new HttpError(404, 'That chapter was not found.');
+    const now = Date.now();
+    return db.tx(async (t) => {
+      const rows = body.chapterId !== undefined
+        ? await t.all('SELECT * FROM chapters WHERE book_id = ? AND id = ?', b.id, body.chapterId)
+        : await t.all('SELECT * FROM chapters WHERE book_id = ? ORDER BY position', b.id);
+      if (body.chapterId !== undefined && !rows.length) throw new HttpError(404, 'That chapter was not found.');
+      let count = 0;
+      const changed = [];
+      for (const c of rows) {
+        const out = docs.replace(JSON.parse(c.doc), re, withText);
+        if (!out.count) continue;
+        const { doc, words } = docs.cleanDoc(out.doc);
+        await t.run('INSERT INTO revisions (id, chapter_id, user_id, version, doc, words, saved_at) VALUES (?, ?, ?, ?, ?, ?, ?)', newId(), c.id, c.user_id, c.version, c.doc, c.words, now);
+        await t.run(`DELETE FROM revisions WHERE chapter_id = ? AND id NOT IN
+          (SELECT id FROM revisions WHERE chapter_id = ? ORDER BY saved_at DESC LIMIT ?)`, c.id, c.id, LIMITS.revisionsPerChapter);
+        await t.run('UPDATE chapters SET doc = ?, words = ?, version = ?, updated_at = ? WHERE id = ?', JSON.stringify(doc), words, c.version + 1, now, c.id);
+        count += out.count;
+        changed.push({ id: c.id, version: c.version + 1, words });
+      }
+      if (changed.length) await touchBook(t, b.id);
+      return { count, chapters: changed };
+    });
   });
 
   // --- chapters ---
@@ -398,7 +514,7 @@ function register(r, ctx) {
 
   r.get('/api/chapters/:id', {}, async (req) => {
     const c = await ownChapter(db, req.user.id, req.params.id);
-    return { chapter: { ...chapterMeta(c), bookId: c.book_id, doc: JSON.parse(c.doc) } };
+    return { chapter: { ...chapterMeta(c), bookId: c.book_id, notes: c.notes || '', doc: JSON.parse(c.doc) } };
   });
 
   // Saves the chapter text. baseVersion must match the stored version, so two tabs or
@@ -436,13 +552,16 @@ function register(r, ctx) {
     return out;
   });
 
-  r.patch('/api/chapters/:id', {}, async (req, res, body) => {
+  r.patch('/api/chapters/:id', { bodyLimit: 128 * 1024 }, async (req, res, body) => {
     const c = await ownChapter(db, req.user.id, req.params.id);
     const title = body.title !== undefined ? text(body.title, 'chapter title', 200, { required: true }) : c.title;
     const status = body.status !== undefined ? (STATUSES.has(body.status) ? body.status : c.status) : c.status;
-    await db.run('UPDATE chapters SET title = ?, status = ? WHERE id = ?', title, status, c.id);
+    const synopsis = body.synopsis !== undefined ? story.longText(body.synopsis, 'synopsis', 2000) : c.synopsis;
+    const notes = body.notes !== undefined ? story.longText(body.notes, 'notes', 20000) : c.notes;
+    await db.run('UPDATE chapters SET title = ?, status = ?, synopsis = ?, notes = ? WHERE id = ?', title, status, synopsis, notes, c.id);
     await touchBook(db, c.book_id);
-    return { chapter: chapterMeta(await db.get('SELECT * FROM chapters WHERE id = ?', c.id)) };
+    const row = await db.get('SELECT * FROM chapters WHERE id = ?', c.id);
+    return { chapter: { ...chapterMeta(row), notes: row.notes } };
   });
 
   r.delete('/api/chapters/:id', {}, async (req) => {

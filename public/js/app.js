@@ -331,6 +331,8 @@ function renderLibrary(books) {
       const r = e.currentTarget.getBoundingClientRect();
       showMenu(r.left, r.bottom + 4, [
         { label: 'Open', run: () => go(`/app/book/${b.id}`) },
+        { label: 'Download for Word (.docx)', run: () => exportBook(b, 'docx') },
+        { label: 'Download as EPUB e-book', run: () => exportBook(b, 'epub') },
         { label: 'Download as Markdown', run: () => exportBook(b, 'md') },
         '-',
         { label: 'Move to trash', danger: true, run: () => trashBook(b) },
@@ -347,16 +349,20 @@ async function newBookFlow() {
     class: `swatch${c === cover ? ' on' : ''}`, type: 'button', dataset: { cover: c }, 'aria-label': `${c} cover`,
     onclick: (e) => { cover = c; $$('.swatch', sw).forEach((x) => x.classList.toggle('on', x === e.currentTarget)); },
   }, el('i'))));
+  const tpl = await templatePicker();
   const b = await modal({
     title: 'New book',
+    wide: true,
     body: el('div', {},
       el('div', { class: 'field' }, el('label', { class: 'field-label', text: 'Title' }), el('input', { id: 'nbTitle', maxlength: '200', placeholder: 'Untitled' })),
-      el('div', { class: 'field' }, el('label', { class: 'field-label', text: 'Cover' }), sw)),
-    actions: [{ label: 'Cancel', value: null }, {
+      el('div', { class: 'field' }, el('label', { class: 'field-label', text: 'Cover' }), sw),
+      el('div', { class: 'field' }, el('label', { class: 'field-label', text: 'Start from' }), tpl.node)),
+    actions: [{ label: 'Import a file instead…', value: 'import' }, { label: 'Cancel', value: null }, {
       label: 'Create book', kind: 'primary',
-      run: async (box) => (await api.post('/api/books', { title: $('#nbTitle', box).value.trim() || 'Untitled', cover })).book,
+      run: async (box) => (await api.post('/api/books', { title: $('#nbTitle', box).value.trim() || 'Untitled', cover, template: tpl.value() })).book,
     }],
   });
+  if (b === 'import') return importFlow();
   if (b) go(`/app/book/${b.id}`);
 }
 
@@ -396,6 +402,8 @@ async function openBook(id, chapterId) {
     book = r.book;
     chapters = r.chapters;
     current = null;
+    document.body.classList.remove('board-mode');
+    if (sprint.timer) endSprint(true);
     if (!stats) {
       try { stats = await api.get(`/api/stats?day=${dayKey()}`); todayWords = stats.today; } catch { /* optional */ }
     }
@@ -409,6 +417,9 @@ async function openBook(id, chapterId) {
   }
   if (!current || current.id !== cid) await loadChapter(cid);
   else renderSidebar();
+  let board = '';
+  try { board = localStorage.getItem(`lw:board:${id}`); } catch { /* ignore */ }
+  if (board && !chapterId && !boardOpen()) toggleBoard(true);
 }
 
 function chapterNumber(i) { return `Chapter ${numWords(i + 1)}`; }
@@ -418,6 +429,7 @@ function renderSidebar() {
   $('#sideBookTitle').textContent = book.title;
   const total = bookWords();
   $('#sideBookMeta').textContent = `${book.author ? book.author + ' · ' : ''}${plural(chapters.length, 'chapter')} · ${fmt(total)} words`;
+  $('#sidePace').textContent = book.wordGoal ? boardPace() : '';
   $('#sideGoal').classList.toggle('hidden', !book.wordGoal);
   if (book.wordGoal) { $('#sideGoal i').style.width = `${Math.min(100, (total / book.wordGoal) * 100)}%`; $('#sideGoal').title = `${fmt(total)} of ${fmt(book.wordGoal)} words`; }
   const list = $('#chapterList');
@@ -461,6 +473,7 @@ function renderSidebar() {
   $('#nextChapter').onclick = () => (next ? selectChapter(next.id) : addChapter());
   renderDocTitle();
   updateCounts();
+  if (boardOpen() && !$('#board').contains(document.activeElement)) renderBoard();
 }
 
 function renderDocTitle() {
@@ -482,6 +495,7 @@ function chapterMenu(anchor, ch) {
   showMenu(r.left, r.bottom + 4, [
     { label: 'Rename…', run: async () => { const t = await promptDialog('Rename chapter', 'Chapter title', ch.title); if (t) patchChapter(ch.id, { title: t }); } },
     { label: 'New chapter after this', run: () => addChapter(ch.id) },
+    { label: 'Notes & synopsis', run: async () => { if (!current || current.id !== ch.id) await selectChapter(ch.id); openNotes(); } },
     '-',
     ...Object.entries(STATUS_NAMES).map(([k, label]) => ({ label, on: ch.status === k, run: () => patchChapter(ch.id, { status: k }) })),
     '-',
@@ -489,25 +503,30 @@ function chapterMenu(anchor, ch) {
   ]);
 }
 
-async function patchChapter(id, body) {
+// With quiet, the sidebar and board aren't redrawn (used while typing notes). Returns
+// whether the change was saved.
+async function patchChapter(id, body, { quiet = false } = {}) {
   try {
     const r = await api.patch(`/api/chapters/${id}`, body);
     const i = chapters.findIndex((c) => c.id === id);
-    if (i >= 0) chapters[i] = { ...chapters[i], title: r.chapter.title, status: r.chapter.status };
+    if (i >= 0) chapters[i] = { ...chapters[i], title: r.chapter.title, status: r.chapter.status, synopsis: r.chapter.synopsis };
     if (current && current.id === id) {
       current.title = r.chapter.title;
+      current.notes = r.chapter.notes;
       if (body.title && document.activeElement !== titleEl()) titleEl().textContent = r.chapter.title;
     }
-    renderSidebar();
-  } catch (e) { toast(e.message); }
+    if (!quiet) { renderSidebar(); if (boardOpen()) renderBoard(); }
+    return true;
+  } catch (e) { toast(e.message); return false; }
 }
 
-async function addChapter(after) {
+async function addChapter(after, { stay = false } = {}) {
   if (!book) return;
   await saver.flush();
   try {
     const r = await api.post(`/api/books/${book.id}/chapters`, { after: after || (current && current.id) });
     chapters = r.chapters;
+    if (stay || boardOpen()) { renderSidebar(); return; }
     await loadChapter(r.chapter.id);
     const t = titleEl();
     t.focus();
@@ -533,6 +552,7 @@ async function deleteChapter(ch) {
 
 async function selectChapter(id) {
   document.body.classList.remove('sidebar-open');
+  if (boardOpen()) await toggleBoard(false);
   if (current && current.id === id) return;
   await loadChapter(id);
 }
@@ -658,7 +678,8 @@ function shortcutsDialog() {
     ['Previous / next chapter', 'Alt PgUp / PgDn'],
     ['Body text', 'Ctrl 0'], ['Heading / Subheading / Subtitle', 'Ctrl 1 / 2 / 3'], ['Quote', 'Ctrl 4'],
     ['Bold / Italic / Underline', 'Ctrl B / I / U'], ['Scene break', 'Ctrl Enter'],
-    ['Find in the page', 'Ctrl F'], ['Focus mode', 'F11'], ['Toggle sidebar', 'Ctrl \\'],
+    ['Find & replace in the book', 'Ctrl H'], ['Outline board', 'Ctrl Shift O'], ['Story bible', 'Ctrl Shift B'],
+    ['Chapter notes', 'Ctrl Shift M'], ['Focus mode', 'F11'], ['Toggle sidebar', 'Ctrl \\'],
     ['Version history', 'Ctrl Shift H'], ['Export', 'Ctrl E'], ['This list', 'Ctrl /'],
   ];
   modal({
@@ -752,26 +773,34 @@ function openDetails() {
       field('Title', 'bdTitle', b.title, { maxlength: '200' }),
       field('Subtitle', 'bdSub', b.subtitle, { maxlength: '300', placeholder: 'Optional' }),
       field('Author', 'bdAuthor', b.author, { maxlength: '120' }),
-      field('Word goal for the book', 'bdGoal', b.wordGoal ? String(b.wordGoal) : '', { inputmode: 'numeric', placeholder: 'e.g. 80000', maxlength: '8' }),
+      el('div', { class: 'field row' },
+        el('div', {}, el('label', { class: 'field-label', for: 'bdGoal', text: 'Word goal for the book' }), el('input', { id: 'bdGoal', value: b.wordGoal ? String(b.wordGoal) : '', inputmode: 'numeric', placeholder: 'e.g. 80000', maxlength: '8' })),
+        el('div', {}, el('label', { class: 'field-label', for: 'bdDeadline', text: 'Finish by' }), el('input', { id: 'bdDeadline', type: 'date', value: b.deadline || '' }))),
+      el('p', { class: 'hint', text: 'With a goal and a date, Lekhira works out how many words a day will get you there.' }),
       el('div', { class: 'field' }, el('label', { class: 'field-label', text: 'Cover' }), sw),
       el('button', { class: 'btn primary block', text: 'Save details', onclick: async () => {
         try {
           const r = await api.patch(`/api/books/${b.id}`, {
-            title: $('#bdTitle').value, subtitle: $('#bdSub').value, author: $('#bdAuthor').value, cover,
+            title: $('#bdTitle').value, subtitle: $('#bdSub').value, author: $('#bdAuthor').value, cover, deadline: $('#bdDeadline').value,
             wordGoal: Math.min(2000000, Number($('#bdGoal').value.replace(/[^\d]/g, '')) || 0),
           });
           book = { ...book, ...r.book };
           renderSidebar();
+          if (boardOpen()) renderBoard();
           toast('Book details saved');
         } catch (e) { toast(e.message); }
       } }));
     body.append(el('div', { class: 'pane-h', text: 'Export' }),
       el('p', { class: 'hint', text: 'Your words are always yours. Download the whole book whenever you like.' }),
       el('div', { class: 'btn-row' },
+        el('button', { class: 'btn sm', text: 'Word (.docx)', title: 'A standard manuscript: Times 12 pt, double-spaced', onclick: () => exportBook(b, 'docx') }),
+        el('button', { class: 'btn sm', text: 'EPUB e-book', onclick: () => exportBook(b, 'epub') }),
+        el('button', { class: 'btn sm', text: 'Print or save PDF', onclick: () => printBook(b) }),
         el('button', { class: 'btn sm', text: 'Markdown', onclick: () => exportBook(b, 'md') }),
-        el('button', { class: 'btn sm', text: 'Plain text', onclick: () => exportBook(b, 'txt') }),
-        el('button', { class: 'btn sm', text: 'Print or save PDF', onclick: () => printBook(b) })),
-      el('div', { class: 'note-card', icon: 'sparkle' }, el('span', { text: 'Markdown opens in Lekhira Studio (Import) with your chapters intact — ready for typeset pages, EPUB and paperback PDF.' })));
+        el('button', { class: 'btn sm', text: 'Plain text', onclick: () => exportBook(b, 'txt') })),
+      el('div', { class: 'pane-h', text: 'Import' }),
+      el('p', { class: 'hint', text: 'Add chapters from a Word, Markdown or text file to the end of this book. Headings become chapters.' }),
+      el('button', { class: 'btn sm', text: 'Import chapters from a file…', onclick: () => importFlow(b) }));
     body.append(el('div', { class: 'pane-h', text: 'Remove' }),
       el('button', { class: 'btn sm danger-ghost', text: 'Move book to trash', onclick: () => { closePanel(); trashBook(b); } }));
   });
@@ -805,12 +834,12 @@ async function printBook(b) {
 
 function openStudio() {
   openPanel('Lekhira Studio', (body) => {
-    body.append(el('p', { class: 'hint', text: 'Lekhira Writes has what you need to write. Lekhira Studio, our desktop app, is where a manuscript becomes a book. It looks and works like Writes, plus:' }));
+    body.append(el('p', { class: 'hint', text: 'Lekhira Writes has everything you need to write and plan a book: the outline board, story bible, notes, find & replace, sprints, and Word and EPUB downloads. Lekhira Studio, our desktop app, is where a manuscript becomes a published book:' }));
     const items = [
       ['pages', 'Typeset book design', 'Your book’s own trim size, running heads, drop caps and a live, page-turning print preview.'],
+      ['bookOpen', 'Print-ready publishing', 'Paperback-ready PDF with bleed and margins set for printers, and a designed EPUB with your cover.'],
       ['sparkle', 'Craft coach & Writing DNA', 'Readability, rhythm and habits, learned from your own style. Never generated.'],
-      ['atlas', 'Story Atlas & Outline', 'Characters, places and threads, with every chapter they appear in.'],
-      ['bookOpen', 'Publish', 'Paperback-ready PDF, EPUB 3 and manuscript DOCX, with a live preview.'],
+      ['atlas', 'Story Atlas', 'Threads and timelines across the whole book, on top of the story bible you keep here.'],
       ['compare', 'Drafts & compare', 'Snapshots of the whole book, compared word by word.'],
       ['offline', 'Local & private', 'Works with no internet. Keep a book only on your computer, or sync it.'],
     ];
@@ -969,6 +998,7 @@ function onGlobalKey(e) {
     if (!$('#roomPop').classList.contains('hidden')) return toggleRoom(false);
     if (document.body.classList.contains('panel-open')) return closePanel();
     if (document.body.classList.contains('focus')) return exitFocus();
+    if (boardOpen()) return toggleBoard(false);
     return;
   }
   if (!book) {
@@ -985,11 +1015,16 @@ function onGlobalKey(e) {
   if (k === 'n' && (e.altKey || e.shiftKey)) { e.preventDefault(); return addChapter(); }
   if (k === 'f' && e.shiftKey) { e.preventDefault(); return toggleFocus(); }
   if (k === 'h' && e.shiftKey) { e.preventDefault(); return openHistory(); }
+  if (k === 'h') { e.preventDefault(); return openFind(); }
+  if (k === 'o' && e.shiftKey) { e.preventDefault(); return toggleBoard(); }
+  if (k === 'b' && e.shiftKey) { e.preventDefault(); return openBible(); }
+  if (k === 'm' && e.shiftKey) { e.preventDefault(); return openNotes(); }
   if (k === 'e') { e.preventDefault(); return openDetails(); }
   if (k === '/') { e.preventDefault(); return shortcutsDialog(); }
   if (k === '\\') { e.preventDefault(); return toggleSidebar(); }
 }
 function stepChapter(d) {
+  if (boardOpen()) return;
   const i = chapters.findIndex((c) => current && c.id === current.id) + d;
   if (chapters[i]) loadChapter(chapters[i].id);
 }
@@ -1044,6 +1079,18 @@ function wire() {
   $('#newBookBtn').onclick = newBookFlow;
   $('#trashBtn').onclick = () => go('/app/trash');
   $('#goalBtn').onclick = changeGoal;
+  $('#importBtn').onclick = () => importFlow();
+  $('#boardBtn').onclick = () => toggleBoard();
+  $('#boardLink').onclick = () => toggleBoard();
+  $('#boardClose').onclick = () => toggleBoard(false);
+  $('#boardImport').onclick = () => importFlow(book);
+  $('#bibleLink').onclick = () => openBible();
+  $('#bibleBtn').onclick = () => openBible();
+  $('#notesLink').onclick = openNotes;
+  $('#notesBtn').onclick = openNotes;
+  $('#findBtn').onclick = openFind;
+  $('#findLink').onclick = openFind;
+  $('#sprintBtn').onclick = sprintFlow;
   $('#sbChapterWords').onclick = wordCountDialog;
   document.addEventListener('keydown', onGlobalKey);
 }

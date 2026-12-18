@@ -110,7 +110,7 @@ function createApp({ db, limiter, mailer }) {
 
     const body = req.method === 'GET' ? {} : await sec.readJson(req, r.opts.bodyLimit || 64 * 1024, { form: !!r.opts.form });
     const out = await r.handler(req, res, body);
-    if (out && typeof out.raw === 'string') {
+    if (out && (typeof out.raw === 'string' || Buffer.isBuffer(out.raw))) {
       res.writeHead(200, { 'Content-Type': out.type, 'Content-Disposition': out.disposition });
       return res.end(out.raw);
     }

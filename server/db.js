@@ -11,7 +11,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 // Timestamps are milliseconds, so Postgres needs BIGINT where SQLite's INTEGER is enough.
 const SCHEMA = `
@@ -47,6 +47,7 @@ const SCHEMA = `
     author TEXT NOT NULL DEFAULT '',
     word_goal INTEGER NOT NULL DEFAULT 0,
     cover TEXT NOT NULL DEFAULT 'gold',
+    deadline TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     deleted_at INTEGER
@@ -63,10 +64,28 @@ const SCHEMA = `
     doc TEXT NOT NULL,
     words INTEGER NOT NULL DEFAULT 0,
     version INTEGER NOT NULL DEFAULT 1,
+    synopsis TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS chapters_book ON chapters(book_id, position);
+
+  -- The story bible: characters, places, objects, lore and research notes for one book.
+  -- Plain text only, like everything else a writer types.
+  CREATE TABLE IF NOT EXISTS elements (
+    id TEXT PRIMARY KEY,
+    book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    aliases TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS elements_book ON elements(book_id, kind);
 
   CREATE TABLE IF NOT EXISTS revisions (
     id TEXT PRIMARY KEY,
@@ -139,10 +158,18 @@ const SCHEMA = `
   CREATE INDEX IF NOT EXISTS app_grants_user ON app_grants(user_id);
 `;
 
+// Columns added after the first release, so databases made before them catch up.
+const ADDED_COLUMNS = [
+  ['users', 'email_verified_at', 'INTEGER'],
+  ['books', 'deadline', "TEXT NOT NULL DEFAULT ''"],
+  ['chapters', 'synopsis', "TEXT NOT NULL DEFAULT ''"],
+  ['chapters', 'notes', "TEXT NOT NULL DEFAULT ''"],
+];
+
 // Opens Postgres when a URL is given, SQLite otherwise.
 async function open({ url, file } = {}) {
   const db = url ? await openPostgres(url) : openSqlite(file);
-  await db.run('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT DO NOTHING', 'schema', String(SCHEMA_VERSION));
+  await db.run('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value', 'schema', String(SCHEMA_VERSION));
   return db;
 }
 
@@ -159,9 +186,10 @@ function openSqlite(file) {
     PRAGMA secure_delete = ON;
   `);
   raw.exec(SCHEMA);
-  // Columns added after the first release.
-  const cols = new Set(raw.prepare('PRAGMA table_info(users)').all().map((c) => c.name));
-  if (!cols.has('email_verified_at')) raw.exec('ALTER TABLE users ADD COLUMN email_verified_at INTEGER');
+  for (const [table, column, type] of ADDED_COLUMNS) {
+    const cols = new Set(raw.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name));
+    if (!cols.has(column)) raw.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+  }
 
   const cache = new Map();
   const stmt = (sql) => {
@@ -244,6 +272,7 @@ async function openPostgres(url) {
     run: async (sql, ...p) => ({ changes: (await c.query(numbered(sql), p)).rowCount }),
   });
   await pool.query(SCHEMA.replace(/\bINTEGER\b/g, 'BIGINT'));
+  await pool.query(ADDED_COLUMNS.map(([t, c, type]) => `ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS ${c} ${type.replace(/\bINTEGER\b/g, 'BIGINT')};`).join('\n'));
   // Supabase also offers every table through its public Data API. Row-level security with no
   // policies shuts that door: only the tables' owner (this server's login) can read them.
   const tables = [...SCHEMA.matchAll(/CREATE TABLE IF NOT EXISTS (\w+)/g)].map((m) => m[1]);

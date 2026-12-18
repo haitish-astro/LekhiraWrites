@@ -15,6 +15,7 @@
   <script src="/js/api.js" defer></script>
   <script src="/js/editor.js" defer></script>
   <script src="/js/pages.js" defer></script>
+  <script src="/js/story.js" defer></script>
   <script src="/js/app.js" defer></script>
 </head>
 <body class="booting">
@@ -40,6 +41,7 @@
         <div class="lib-actions">
           <button class="btn ghost" id="trashBtn">Trash</button>
           <button class="btn ghost" id="shortcutsBtn">Shortcuts</button>
+          <button class="btn" id="importBtn" title="Bring in a Word, Markdown or text file"><i data-icon="upload"></i>Import</button>
           <button class="btn primary" id="newBookBtn">New book</button>
         </div>
       </div>
@@ -73,6 +75,7 @@
         <div class="side-book-title" id="sideBookTitle"></div>
         <div class="side-book-meta" id="sideBookMeta"></div>
         <div class="side-goal hidden" id="sideGoal"><i></i></div>
+        <div class="side-pace" id="sidePace"></div>
       </button>
       <div class="side-label"><span>Chapters</span>
         <span class="side-label-btns">
@@ -81,6 +84,10 @@
       </div>
       <ol id="chapterList" class="chapter-list"></ol>
       <nav class="side-foot">
+        <button class="side-link" id="boardLink"><i data-icon="outline"></i>Outline board</button>
+        <button class="side-link" id="bibleLink"><i data-icon="people"></i>Story bible</button>
+        <button class="side-link" id="notesLink"><i data-icon="notes"></i>Chapter notes</button>
+        <button class="side-link" id="findLink"><i data-icon="search"></i>Find &amp; replace</button>
         <button class="side-link" id="historyLink"><i data-icon="history"></i>Version history</button>
         <button class="side-link" id="exportLink"><i data-icon="export"></i>Export</button>
         <a class="side-link" href="/app" data-link><i data-icon="library"></i>Library</a>
@@ -118,11 +125,29 @@
           <button class="icon-btn" data-cmd="redo" title="Redo (Ctrl+Y)" data-icon="redo"></button>
         </div>
         <div class="tb-group">
+          <button class="icon-btn" id="boardBtn" title="Outline board (Ctrl+Shift+O)" data-icon="outline"></button>
+          <button class="icon-btn" id="bibleBtn" title="Story bible (Ctrl+Shift+B)" data-icon="people"></button>
+          <button class="icon-btn" id="notesBtn" title="Chapter notes (Ctrl+Shift+M)" data-icon="notes"></button>
+          <button class="icon-btn" id="findBtn" title="Find &amp; replace (Ctrl+H)" data-icon="search"></button>
+        </div>
+        <div class="tb-group">
           <button class="icon-btn" id="historyBtn" title="Version history (Ctrl+Shift+H)" data-icon="history"></button>
           <button class="icon-btn glyph room-btn" id="roomBtn" title="Writing room — how the page looks while you write"><span>Aa</span></button>
           <button class="icon-btn" id="focusBtn" title="Focus mode (F11)" data-icon="focus"></button>
         </div>
       </div>
+
+      <section id="board" aria-label="Outline board">
+        <div class="board-head">
+          <div><h2 class="board-title">Outline</h2><p class="board-sub" id="boardSub"></p></div>
+          <div class="board-actions">
+            <div class="board-legend" id="boardLegend"></div>
+            <button class="btn sm ghost" id="boardImport">Import chapters…</button>
+            <button class="btn sm" id="boardClose">Back to writing</button>
+          </div>
+        </div>
+        <div class="board-grid" id="boardGrid"></div>
+      </section>
 
       <div id="scroller">
         <article id="page" class="theme-charcoal para-indent">
@@ -151,6 +176,8 @@
           </button>
           <span class="sb-dot"></span>
           <span id="sbBookWords"></span>
+          <span class="sb-dot"></span>
+          <button class="sb-link sprint" id="sprintBtn" title="Writing sprint: write against the clock">Sprint</button>
         </div>
       </footer>
       <div id="focusHint">Focus mode · press <kbd>Esc</kbd> to return</div>

@@ -112,4 +112,74 @@ function chapterToText(title, doc) {
   return out.join('\n');
 }
 
-module.exports = { cleanDoc, emptyDoc, docFromParagraphs, countWords, chapterToMarkdown, chapterToText, blockText, DOC_VERSION };
+// ---------- find and replace ----------
+// The pattern for what the writer typed: literal text (never a regular expression they wrote),
+// optionally whole words only. Returns null for an empty query.
+function finder(query, { matchCase = false, wholeWord = false } = {}) {
+  const q = String(query || '').replace(STRIP, '').replace(/\r\n?|\n/g, ' ');
+  if (!q) return null;
+  const esc = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const src = wholeWord ? `(?<![\\p{L}\\p{N}_])${esc}(?![\\p{L}\\p{N}_])` : esc;
+  return new RegExp(src, `gu${matchCase ? '' : 'i'}`);
+}
+
+// Each match in the document: { blockId, offset, length, before, match, after }.
+function search(doc, re, limit = 1000) {
+  const out = [];
+  for (const b of doc.blocks) {
+    if (b.t === 'break') continue;
+    const text = blockText(b);
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(text)) && out.length < limit) {
+      if (!m[0]) { re.lastIndex++; continue; }
+      out.push({
+        blockId: b.id, offset: m.index, length: m[0].length,
+        before: text.slice(Math.max(0, m.index - 48), m.index), match: m[0], after: text.slice(m.index + m[0].length, m.index + m[0].length + 48),
+      });
+    }
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+// Replaces every match with literal text. The new text takes the formatting of the first
+// letter it replaces. Returns { doc, count }; doc is a new object.
+function replace(doc, re, withText) {
+  const rep = String(withText).replace(STRIP, '').replace(/\r\n?|\n/g, ' ');
+  let count = 0;
+  const blocks = doc.blocks.map((b) => {
+    if (b.t === 'break') return b;
+    const text = blockText(b);
+    re.lastIndex = 0;
+    if (!re.test(text)) return b;
+    const marks = [];
+    for (const r of b.r) for (let i = 0; i < r.x.length; i++) marks.push(r.m || 0);
+    let out = '';
+    const om = [];
+    let last = 0;
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(text))) {
+      if (!m[0]) { re.lastIndex++; continue; }
+      out += text.slice(last, m.index);
+      for (let i = last; i < m.index; i++) om.push(marks[i]);
+      out += rep;
+      for (let i = 0; i < rep.length; i++) om.push(marks[m.index]);
+      last = m.index + m[0].length;
+      count++;
+    }
+    out += text.slice(last);
+    for (let i = last; i < text.length; i++) om.push(marks[i]);
+    const runs = [];
+    for (let i = 0; i < out.length; i++) {
+      const prev = runs[runs.length - 1];
+      if (prev && (prev.m || 0) === om[i]) prev.x += out[i];
+      else runs.push(om[i] ? { x: out[i], m: om[i] } : { x: out[i] });
+    }
+    return { ...b, r: runs };
+  });
+  return { doc: { ...doc, blocks }, count };
+}
+
+module.exports = { cleanDoc, emptyDoc, docFromParagraphs, countWords, chapterToMarkdown, chapterToText, blockText, finder, search, replace, DOC_VERSION };
